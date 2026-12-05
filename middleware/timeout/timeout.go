@@ -76,7 +76,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		// An enclosing timeout.New whose deadline fires first, or one that already answered,
 		// leaves nothing to guard: a goroutine of our own would time the ctx out a second time.
 		if nested && (req.answered.Load() || enclosingFiresFirst(parent, ctx, deadline)) {
-			err := runInline(h, ctx)
+			err := runHandler(h, ctx)
 			if parent.Err() != nil || req.answered.Load() {
 				// The enclosing timeout.New answers this request.
 				return err
@@ -98,13 +98,11 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			defer snap.release()
 		}
 
-		// Channel for handler result, fiber.ErrInternalServerError after a panic
-		done := make(chan error, 1)
-		// handlerDone is closed once the handler goroutine has fully exited
-		// (covering both the normal and panic paths). It tells the timeout path
-		// when the goroutine has stopped touching the context, which is what makes
-		// reclaiming the abandoned context race-free.
+		// Closing handlerDone publishes handlerErr to the success path. The same
+		// close also tells the timeout path when it can reclaim the context.
 		handlerDone := make(chan struct{})
+		var handlerErr error
+		var returned bool
 		// Read before the handler can change the method. A HEAD response carries no body
 		// (RFC 9110 §9.3.2), and fasthttp sends the timeout response from a fresh RequestCtx
 		// that never saw the request, so it cannot tell a HEAD apart there.
@@ -113,42 +111,27 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		// Run handler in goroutine so we can race against the timeout
 		go func() {
 			defer close(handlerDone)
-			defer func() {
-				if p := recover(); p != nil {
-					log.Errorw("panic recovered in timeout handler", "panic", p, "stack", string(debug.Stack()))
-					select {
-					case done <- fiber.ErrInternalServerError:
-					default:
-						// Middleware already returned, panic discarded
-					}
-				}
-			}()
-			err := h(ctx)
-			select {
-			case done <- err:
-			default:
-				// Middleware already returned, error discarded
-			}
+			handlerErr = runHandler(h, ctx)
+			returned = true
 		}()
 
 		// Wait for handler completion, panic, or timeout
 		select {
-		case err := <-done:
-			// Handler finished or panicked - cleanup and return
-			cancel()
-			if req.answered.Load() {
-				// An inner timeout.New answered, and the handler it gave up on may still read the context.
-				return err
+		case <-handlerDone:
+			if returned {
+				cancel()
+				if req.answered.Load() {
+					// An inner timeout answered while its own worker still owns the context.
+					return handlerErr
+				}
+				ctx.SetContext(parent)
+				return handleResult(handlerErr, ctx, cfg)
 			}
-			ctx.SetContext(parent)
-			return handleResult(err, ctx, cfg)
-
+			// runtime.Goexit runs defers without returning a handler result.
+			<-tCtx.Done()
 		case <-tCtx.Done():
-			// Timeout occurred - abandon context and return immediately.
-			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
-			// the pool once the handler goroutine finishes, instead of leaking.
-			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 		}
+		return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 	}
 }
 
@@ -167,8 +150,8 @@ func enclosingFiresFirst(parent context.Context, ctx fiber.Ctx, deadline time.Ti
 	return ok && enclosingDeadline.Equal(parentDeadline)
 }
 
-// runInline runs h on the calling goroutine with the panic handling of the goroutine path.
-func runInline(h fiber.Handler, ctx fiber.Ctx) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
+// runHandler runs h on the calling goroutine and converts a panic into a handler error.
+func runHandler(h fiber.Handler, ctx fiber.Ctx) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
 	defer func() {
 		if p := recover(); p != nil {
 			log.Errorw("panic recovered in timeout handler", "panic", p, "stack", string(debug.Stack()))
@@ -216,13 +199,21 @@ func handleTimeout(
 	cfg Config,
 	isHead bool,
 ) error {
+	// A response hook or body stream can unwind before either pool is held.
+	// Unlock first so a nested timeout can finish before we wait for its worker.
+	handedOff := false
+	defer func(done <-chan struct{}) {
+		if !handedOff {
+			<-done
+		}
+	}(handlerDone)
 	req.mu.Lock()
 	defer req.mu.Unlock()
 
 	var timeoutErr error
 	var held *fasthttp.Response
 	switch {
-	case req.answered.Swap(true):
+	case req.answered.Swap(true) && ctx.RequestCtx().LastTimeoutErrorResponse() != nil:
 		// Another timeout.New of this request answered and fasthttp holds its response,
 		// so only wait for our goroutine too.
 		held, timeoutErr = req.held, fiber.ErrServiceUnavailable
@@ -268,6 +259,7 @@ func handleTimeout(
 		// That handler still runs on the request: leave the context to the garbage collector, as abandonTimedOut does.
 		req.held = held
 		ctx.Abandon()
+		handedOff = true
 		cancel()
 		return fiber.NewError(held.StatusCode())
 	}
@@ -278,6 +270,7 @@ func handleTimeout(
 	// so we never race with goroutines still using it. This fixes the unbounded
 	// fiber.Ctx leak that previously affected every timed-out request (#4359).
 	ctx.ScheduleReclaim(handlerDone, cancel)
+	handedOff = true
 	return timeoutErr
 }
 

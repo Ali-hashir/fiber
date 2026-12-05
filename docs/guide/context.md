@@ -47,6 +47,35 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
+### Checking handlers with fiberlint
+
+Build Fiber's vet tool from the repository root, then run it in your application
+with the same Go toolchain:
+
+```sh
+go build -o /tmp/fiberlint ./cmd/fiberlint
+# From your application's module:
+go vet -vettool=/tmp/fiberlint ./...
+```
+
+For example, a handler on an app created with `fiber.New()` can read a route
+parameter with `id := c.Params("id")`. Storing `id` in a package variable
+keeps a reference to request data. The diagnostic highlights the assignment
+and points back to `c.Params("id")`. Trimming the string can still retain the
+same storage. Assigning `strings.Clone(id)` keeps an independent copy. To inspect both
+locations in machine-readable form, add `-json` to the vet command.
+
+The checker follows known Fiber accessors through local code and supported
+helpers into package storage, external channels, goroutines and delayed
+callbacks. It accounts for copies and locally visible `Immutable` settings.
+When it cannot establish the handling app's configuration, it checks pooled
+handles and other unconditional sources. It recognizes synchronization through
+a local `WaitGroup` or a private completion channel. A worker that writes to a
+global can still leak request data even when the handler waits for it. In timeout middleware it
+checks whether every return path waits for the worker or protects both the
+Fiber context and the underlying fasthttp request. Custom synchronization, dynamic dispatch,
+reflection and unmodeled helpers can limit what the checker can establish.
+
 ### Using context outside the handler
 
 `fiber.Ctx` is recycled after each request. If you need a context that lives

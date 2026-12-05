@@ -9,10 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -759,12 +761,63 @@ func Test_Timeout_OnTimeout_ResetsBodyStream(t *testing.T) {
 
 type closeSignalStream struct {
 	neverReturningReader
-	closed chan struct{}
+	closed       chan struct{}
+	panicOnClose bool
 }
 
 func (s closeSignalStream) Close() error {
 	close(s.closed)
+	if s.panicOnClose {
+		panic("stream close failed")
+	}
 	return nil
+}
+
+func Test_Timeout_StreamClosePanicWaitsForHandler(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	synctest.Test(t, func(t *testing.T) {
+		var raw fasthttp.RequestCtx
+		c := app.AcquireCtx(&raw)
+		release := make(chan struct{}, 1)
+		defer close(release)
+		readRequest := make(chan bool, 1)
+		stream := closeSignalStream{closed: make(chan struct{}), panicOnClose: true}
+		h := New(func(c fiber.Ctx) error {
+			<-release
+			readRequest <- c.RequestCtx() == &raw
+			return nil
+		}, Config{Timeout: time.Second, OnTimeout: func(c fiber.Ctx) error { return c.SendStream(stream) }})
+		unwound := make(chan any, 1)
+		go func() {
+			defer func() { unwound <- recover() }()
+			defer app.ReleaseCtx(c)
+			t.Errorf("expected stream close to panic, got %v", h(c))
+		}()
+		apptest.Recv(t, stream.closed, 5*time.Second, "the timeout did not close the stream")
+		synctest.Wait()
+		if len(unwound) != 0 {
+			t.Error("the panic reached the caller while its handler still owned the request")
+		}
+		release <- struct{}{}
+		require.True(t, apptest.Recv(t, readRequest, time.Second), "the worker lost its request before returning")
+		require.Equal(t, "stream close failed", apptest.Recv(t, unwound, time.Second))
+	})
+}
+
+func Test_Timeout_HandlerGoexit(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	synctest.Test(t, func(t *testing.T) {
+		c := apptest.Ctx(t, app)
+		h := New(func(fiber.Ctx) error {
+			runtime.Goexit()
+			return nil
+		}, Config{Timeout: time.Hour, OnTimeout: func(fiber.Ctx) error { return fiber.ErrGatewayTimeout }})
+		start := time.Now()
+		require.ErrorIs(t, h(c), fiber.ErrGatewayTimeout)
+		require.Equal(t, time.Hour, time.Since(start), "Goexit produced no result before the deadline")
+	})
 }
 
 // fasthttp sends a copy of the OnTimeout response without its body stream, so nothing else closes the stream.
