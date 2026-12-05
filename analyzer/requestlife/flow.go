@@ -13,6 +13,7 @@ type analysisState struct {
 	fn         *ssa.Function
 	lookup     func(*ssa.Function) summary
 	conditions map[ssa.Value]bool
+	reclaimed  map[*ssa.Go]ssa.Value
 	guard      boolGuard
 	result     summary
 }
@@ -285,10 +286,10 @@ func (a *analysisState) step(f *frame, ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Go:
-		if joinedClosure(x) {
-			a.call(f, &x.Call, x.Pos())
-		} else {
-			a.async(f, &x.Call, x.Pos())
+		// A managed worker can still publish data of its own.
+		a.call(f.fork(), &x.Call, x.Pos())
+		if !joinedClosure(x) {
+			a.async(f, x)
 		}
 	case *ssa.Defer:
 		// Go evaluates arguments now, but a closure reads captured storage
@@ -359,10 +360,33 @@ func (a *analysisState) send(f *frame, pos token.Pos, ch, v value) {
 	f.store(ch, v)
 }
 
-func (a *analysisState) async(f *frame, call *ssa.CallCommon, pos token.Pos) {
+func (a *analysisState) async(f *frame, start *ssa.Go) {
+	call := &start.Call
 	payload := f.sources(f.get(call.Value))
+	if len(payload) != 0 {
+		protected, checked := a.reclaimed[start]
+		if !checked {
+			if a.reclaimed == nil {
+				a.reclaimed = make(map[*ssa.Go]ssa.Value)
+			}
+			protected = reclaimedBinding(start)
+			a.reclaimed[start] = protected
+		}
+		if protected != nil {
+			// The completion protocol covers this context only. A second
+			// context or separately captured request buffer still escapes.
+			if closure, ok := call.Value.(*ssa.MakeClosure); ok {
+				payload = origins{}
+				for _, binding := range closure.Bindings {
+					if binding != protected {
+						maps.Copy(payload, f.sources(f.get(binding)))
+					}
+				}
+			}
+		}
+	}
 	for _, arg := range call.Args {
 		maps.Copy(payload, f.sources(f.get(arg)))
 	}
-	a.retain(pos, payload, "passed to a goroutine")
+	a.retain(start.Pos(), payload, "passed to a goroutine")
 }

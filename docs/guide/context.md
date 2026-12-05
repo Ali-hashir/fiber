@@ -69,9 +69,11 @@ helpers into package storage, external channels, goroutines and delayed
 callbacks. It accounts for copies and locally visible `Immutable` settings.
 When it cannot establish the handling app's configuration, it checks pooled
 handles and other unconditional sources. It recognizes bounded synchronization
-patterns such as `WaitGroup.Go` followed by `Wait`. Custom reclamation schemes
-can intentionally retain a context and still produce a diagnostic. Dynamic
-dispatch, reflection and unmodeled helpers can hide an escape.
+patterns such as `WaitGroup.Go` followed by `Wait`. In timeout middleware it
+checks whether every return path waits for the worker or protects both the
+Fiber context and the underlying fasthttp request. Data the worker publishes
+elsewhere can still escape. Custom synchronization, dynamic dispatch,
+reflection and unmodeled helpers can limit what the checker can establish.
 
 ### Using context outside the handler
 

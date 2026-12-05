@@ -22,6 +22,19 @@ func Test_RequestLifetime(t *testing.T) {
 		t.Fatalf("expected one result for the consumer package, got %d", len(results))
 	}
 	act := results[0].Action
+	t.Run("timeout middleware", func(t *testing.T) {
+		t.Parallel()
+		for _, dep := range act.Deps {
+			if dep.Analyzer != requestlife.Analyzer || dep.Package.PkgPath != "github.com/gofiber/fiber/v3/middleware/timeout" {
+				continue
+			}
+			for _, diagnostic := range dep.Diagnostics {
+				t.Errorf("%s: %s", dep.Package.Fset.Position(diagnostic.Pos), diagnostic.Message)
+			}
+			return
+		}
+		t.Fatal("consumer fixture did not exercise the timeout middleware")
+	})
 	dir := filepath.Join(testdata, "cases")
 	var previous token.Position
 	for _, diagnostic := range act.Diagnostics {
