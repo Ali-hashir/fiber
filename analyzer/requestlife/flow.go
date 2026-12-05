@@ -1,6 +1,7 @@
 package requestlife
 
 import (
+	"go/constant"
 	"go/token"
 	"go/types"
 	"maps"
@@ -14,6 +15,7 @@ type analysisState struct {
 	lookup     func(*ssa.Function) summary
 	conditions map[ssa.Value]bool
 	reclaimed  map[*ssa.Go]ssa.Value
+	receives   map[*ssa.MakeChan]map[*ssa.UnOp]ssa.Value
 	guard      boolGuard
 	result     summary
 }
@@ -83,6 +85,14 @@ func analyze(fn *ssa.Function, lookup func(*ssa.Function) summary) summary {
 		for _, ins := range p.block.Instrs {
 			if v, ok := ins.(ssa.Value); ok {
 				delete(conditions, v)
+				// A loop can evaluate the same SSA definition on a later iteration.
+				if len(prev) != 0 {
+					for predicate := range conditions {
+						if operand, _, _ := constantTest(predicate); operand == v {
+							delete(conditions, predicate)
+						}
+					}
+				}
 			}
 			a.step(f, ins)
 		}
@@ -93,7 +103,7 @@ func analyze(fn *ssa.Function, lookup func(*ssa.Function) summary) summary {
 				if b := boolLiteral(cond); b != 0 && b != truthByte(truth) {
 					continue
 				}
-				if prior, ok := conditions[cond]; ok && prior != truth {
+				if !compatibleBranch(conditions, cond, truth) {
 					continue
 				}
 				facts = maps.Clone(conditions)
@@ -103,6 +113,47 @@ func analyze(fn *ssa.Function, lookup func(*ssa.Function) summary) summary {
 		}
 	}
 	return a.result
+}
+
+// constantTest recognizes scalar comparisons against a literal. The SSA operand
+// distinguishes a repeated test of the same value from two independent calls.
+func constantTest(cond ssa.Value) (operand ssa.Value, literal constant.Value, equality bool) { //nolint:nonamedreturns // Identify the two operands and comparison sense.
+	op, ok := cond.(*ssa.BinOp)
+	if !ok || op.Op != token.EQL && op.Op != token.NEQ {
+		return nil, nil, false
+	}
+	for _, pair := range [...][2]ssa.Value{{op.X, op.Y}, {op.Y, op.X}} {
+		if literal, ok := pair[1].(*ssa.Const); ok && literal.Value != nil {
+			return pair[0], literal.Value, op.Op == token.EQL
+		}
+	}
+	return nil, nil, false
+}
+
+func compatibleBranch(facts map[ssa.Value]bool, cond ssa.Value, truth bool) bool {
+	if previous, ok := facts[cond]; ok {
+		return previous == truth
+	}
+	operand, literal, equality := constantTest(cond)
+	if operand == nil {
+		return true
+	}
+	equal := truth == equality
+	for other, outcome := range facts {
+		x, k, eq := constantTest(other)
+		if x != operand {
+			continue
+		}
+		previouslyEqual := outcome == eq
+		if constant.Compare(literal, token.EQL, k) {
+			if equal != previouslyEqual {
+				return false
+			}
+		} else if equal && previouslyEqual {
+			return false
+		}
+	}
+	return true
 }
 
 func isReference(t types.Type) bool {
@@ -130,8 +181,15 @@ func (a *analysisState) record(k sink, os origins) {
 // Publication through a parameter is an effect until a caller supplies
 // evidence that the destination is external. A local pointer or channel does
 // not itself let its contents outlive the handler.
-func (a *analysisState) publish(dst value, pos token.Pos, os origins, message string) {
+func (a *analysisState) publish(f *frame, dst value, pos token.Pos, os origins, message string) {
+	if len(os) == 0 {
+		return
+	}
 	for loc := range dst[""].refs {
+		if f.globallyReachable(loc) {
+			a.retain(pos, os, message)
+			continue
+		}
 		switch p := loc.base.(type) {
 		case *ssa.Global:
 			a.retain(pos, os, message)
@@ -247,15 +305,19 @@ func (a *analysisState) step(f *frame, ins ssa.Instruction) {
 				return
 			}
 			r := f.load(v)
-			if canBorrow(x.Type()) {
-				r.add(sourceValue(v[""].sources))
-			}
-			if isReference(x.Type()) && globalName(v) != "" {
-				r.add(v)
+			r.add(sourceValue(v[""].sources))
+			if isReference(x.Type()) {
+				for loc := range v[""].refs {
+					_, global := loc.base.(*ssa.Global)
+					_, initialized := f.memory[loc.base]
+					if global && !initialized {
+						r.include("", leaf{refs: map[location]struct{}{loc: {}}})
+					}
+				}
 			}
 			f.values[x] = r
 		case token.ARROW:
-			r := f.load(v)
+			r := f.get(a.receive(x))
 			if x.CommaOk {
 				r = tupleField(0, r)
 			}
@@ -267,13 +329,13 @@ func (a *analysisState) step(f *frame, ins ssa.Instruction) {
 		if name := globalName(dst); name != "" {
 			message = "assigned to package variable " + name
 		}
-		a.publish(dst, x.Pos(), f.sources(get(x.Val)), message)
+		a.publish(f, dst, x.Pos(), f.sources(get(x.Val)), message)
 		f.store(dst, get(x.Val))
 	case *ssa.MapUpdate:
 		dst := get(x.Map)
 		os := f.sources(get(x.Key))
 		maps.Copy(os, f.sources(get(x.Value)))
-		a.publish(dst, x.Pos(), os, "stored in an external map")
+		a.publish(f, dst, x.Pos(), os, "stored in an external map")
 		key := elementKey(x.Key)
 		f.store(subaddress(dst, key), get(x.Value))
 		f.store(subaddress(dst, "keys/"+key), get(x.Key))
@@ -303,8 +365,18 @@ func (a *analysisState) step(f *frame, ins ssa.Instruction) {
 		}
 		f.deferred = nil
 	case *ssa.Call:
-		if pkg, recv, name := ownershipMethod(&x.Call); pkg == "sync" && recv == "WaitGroup" && name == "Go" && !waitsForGroup(x) {
-			a.retain(x.Pos(), f.sources(get(x.Call.Args[len(x.Call.Args)-1])), "captured by a goroutine")
+		if builtin, ok := x.Call.Value.(*ssa.Builtin); ok && builtin.Name() == "append" {
+			f.values[x] = a.appended(f, x)
+			return
+		}
+		if groupMethod(&x.Call) == "Go" {
+			callback := x.Call.Args[len(x.Call.Args)-1]
+			// Waiting protects the callback's lifetime, but does not undo a
+			// publication the callback makes while it is running.
+			a.call(f.fork(), &ssa.CallCommon{Value: callback}, x.Pos())
+			if !waitsForGroup(x, borrowedReceiver(&x.Call), nil) {
+				a.retain(x.Pos(), f.sources(get(callback)), "captured by a goroutine")
+			}
 		}
 		result := a.call(f, &x.Call, x.Pos())
 		pkg, _, name := ownershipMethod(&x.Call)
@@ -355,8 +427,87 @@ func readPart(f *frame, v value, key string, t types.Type) value {
 	return out
 }
 
+// Match a receive only when the channel's entire lifetime is a straight-line
+// sequence of local operations. A shared channel may have other consumers.
+func (a *analysisState) receive(at *ssa.UnOp) ssa.Value {
+	q, ok := at.X.(*ssa.MakeChan)
+	if !ok || q.Block() != at.Block() {
+		return nil
+	}
+	if cache, ok := a.receives[q]; ok {
+		return cache[at]
+	}
+	if a.receives == nil {
+		a.receives = make(map[*ssa.MakeChan]map[*ssa.UnOp]ssa.Value)
+	}
+	a.receives[q] = localReceives(q)
+	return a.receives[q][at]
+}
+
+func localReceives(q *ssa.MakeChan) map[*ssa.UnOp]ssa.Value {
+	const closeBuiltin = "close"
+	size, ok := q.Size.(*ssa.Const)
+	if !ok || size.Value == nil {
+		return nil
+	}
+	capacity, ok := constant.Int64Val(size.Value)
+	if !ok {
+		return nil
+	}
+	for _, use := range *q.Referrers() {
+		if use.Block() != q.Block() {
+			return nil
+		}
+		switch u := use.(type) {
+		case *ssa.Send:
+			if u.Chan != q || u.X == q {
+				return nil
+			}
+		case *ssa.UnOp:
+			if u.Op != token.ARROW {
+				return nil
+			}
+		case *ssa.Call:
+			b, ok := u.Call.Value.(*ssa.Builtin)
+			if !ok || b.Name() != closeBuiltin && b.Name() != "len" && b.Name() != "cap" {
+				return nil
+			}
+		case *ssa.DebugRef:
+		default:
+			return nil
+		}
+	}
+	matched := make(map[*ssa.UnOp]ssa.Value)
+	var queue []ssa.Value
+	closed := false
+	for _, ins := range q.Block().Instrs {
+		switch x := ins.(type) {
+		case *ssa.Send:
+			if x.Chan == q {
+				if closed || int64(len(queue)) >= capacity {
+					return matched // No later receive can execute.
+				}
+				queue = append(queue, x.X)
+			}
+		case *ssa.UnOp:
+			if x.Op == token.ARROW && x.X == q {
+				if len(queue) == 0 {
+					return matched // Blocks, or reads only zero values after close.
+				}
+				matched[x] = queue[0]
+				queue = queue[1:]
+			}
+		case *ssa.Call:
+			if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == closeBuiltin && x.Call.Args[0] == q {
+				closed = true
+			}
+		}
+	}
+	return matched
+}
+
 func (a *analysisState) send(f *frame, pos token.Pos, ch, v value) {
-	a.publish(ch, pos, f.sources(v), "sent on an external channel")
+	a.publish(f, ch, pos, f.sources(v), "sent on an external channel")
 	f.store(ch, v)
 }
 

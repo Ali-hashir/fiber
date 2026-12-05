@@ -59,6 +59,7 @@ func Test_RequestLifetime(t *testing.T) {
 		{"assignment", "flows.go", "saved = id", `c.Params("sku")`},
 		{"imported accessor", "flows.go", "saved = borrowed", "helpers.Values(c)"},
 		{"goroutine", "async.go", "go observe(id)", `c.Params("id")`},
+		{"trimmed header", "textviews.go", "saved = strings.TrimSpace(token)", `c.Get("Authorization")`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

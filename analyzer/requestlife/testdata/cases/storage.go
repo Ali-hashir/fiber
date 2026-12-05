@@ -66,3 +66,58 @@ func bind(c fiber.Ctx) error {
 	number = fields.Age
 	return nil
 }
+
+var publishedRecord *record
+var fieldsFromQuery struct{ Name string }
+var externalStrings = make([]string, 2)
+var shared []string
+
+func copyAndPublish(c fiber.Ctx) error {
+	raw := c.BodyRaw()
+	id := c.Query("id")
+	dst := make([]string, 1)
+	copy(dst, []string{"owned", id})
+	saved = dst[0]
+	copy(dst, []string{id})
+	saved = dst[0] // want "^request-backed"
+	copy(dst, []string{"reset"})
+	saved = dst[0]
+	items := make([]record, 1)
+	copy(items, []record{{data: raw, label: "owned"}})
+	saved = items[0].label
+	payload = items[0].data // want "^request-backed"
+
+	values := append([]string{"owned"}, id)
+	saved = values[0]
+	saved = values[1] // want "^request-backed"
+
+	spare := make([]string, 1, 2)
+	reused := append(spare, id)
+	saved = spare[:2][1] // want "^request-backed"
+	reused[1] = "reset"
+	saved = spare[:2][1]
+	copy(externalStrings, []string{id}) // want "^request-backed"
+	copy(externalStrings[:0], []string{id})
+
+	empty := make([]string, 0, 2)
+	shared = empty[:1:1]
+	_ = append(empty, "owned", id)
+	_ = append(empty, id) // want "^request-backed"
+
+	q := make(chan string, 2)
+	q <- "owned"
+	q <- id
+	saved = <-q
+	saved = <-q // want "^request-backed"
+	q <- "owned"
+	saved = <-q
+
+	item := new(record)
+	publishedRecord = item
+	item.data = raw // want "^request-backed"
+	alias := publishedRecord
+	publishedRecord = nil
+	item.data = raw
+	alias.data = raw
+	return c.Bind().Query(&fieldsFromQuery) // want "^request-backed"
+}

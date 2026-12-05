@@ -17,6 +17,8 @@ const (
 	defaultResType    = "DefaultRes"
 	fiberResType      = "Res"
 	queryMethod       = "Query"
+	hijackMethod      = "Hijack"
+	allMethod         = "All"
 )
 
 func namedObject(t types.Type) *types.TypeName {
@@ -179,9 +181,9 @@ func fiberView(recv, method string) (borrowed, conditional bool) { //nolint:nona
 	return false, false
 }
 
-// rawView lists methods returning the receiver's own buffers, views or stream
-// handles. A separately constructed fasthttp.Request has the same methods, so
-// its type alone never establishes handler provenance.
+// rawView lists methods returning the receiver's own buffers, stream handles
+// or iterators that close over it. An independent fasthttp.Request has the
+// same methods, so its type alone never establishes handler provenance.
 //
 //nolint:goconst // Separate fasthttp receiver types have different method sets with overlapping names.
 func rawView(recv, method string) bool {
@@ -199,7 +201,7 @@ func rawView(recv, method string) bool {
 		}
 	case "RequestHeader", "ResponseHeader", "header":
 		switch method {
-		case "Peek", "PeekBytes", "PeekCanonical", "PeekAll", "PeekKeys", "PeekTrailerKeys", "Header",
+		case allMethod, "AllInOrder", "Cookies", "Peek", "PeekBytes", "PeekCanonical", "PeekAll", "PeekKeys", "PeekTrailerKeys", "Header",
 			"Host", "Method", "Protocol", "RequestURI", "ContentType", "UserAgent", "Referer",
 			"PeekCookie", "Server", "StatusMessage":
 			return true
@@ -214,35 +216,28 @@ func rawView(recv, method string) bool {
 		}
 	case "Args":
 		switch method {
-		case "Peek", "PeekBytes", "PeekMulti", "PeekMultiBytes", "QueryString":
+		case allMethod, "Peek", "PeekBytes", "PeekMulti", "PeekMultiBytes", "QueryString":
 			return true
 		}
 	}
 	return false
 }
 
-// retainedCallback returns the callback's index in Args. All modeled methods
-// take exactly one explicit argument; a static method call or method expression
-// may also carry its receiver in Args[0].
-func retainedCallback(common *ssa.CallCommon) int {
-	pkg, recv, method := ownershipMethod(common)
+// These methods take a callback as their last argument.
+func retainsCallback(pkg, recv, method string) bool {
 	switch pkg {
 	case ownershipFiber:
 		switch recv {
 		case fiberCtxType, "DefaultCtx", fiberResType, defaultResType:
-			if method == "SendStreamWriter" || method == "Hijack" {
-				return len(common.Args) - 1
-			}
+			return method == "SendStreamWriter" || method == hijackMethod
 		}
 	case ownershipFastHTTP:
 		switch recv {
 		case "RequestCtx", "Request", "Response":
-			if method == "SetBodyStreamWriter" || method == "Hijack" {
-				return len(common.Args) - 1
-			}
+			return method == "SetBodyStreamWriter" || method == hijackMethod
 		}
 	}
-	return -1
+	return false
 }
 
 // boundFields describes storage populated by binders that pass request strings

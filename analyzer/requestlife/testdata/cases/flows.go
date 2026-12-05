@@ -26,6 +26,7 @@ func routes() {
 	app.Get("/helpers/:id", fromHelpers)
 	app.Get("/branches", branches)
 	app.Get("/containers", containers)
+	app.Get("/copy", copyAndPublish)
 	app.Get("/async/:id", async)
 	app.Get("/defer", deferred)
 	app.Get("/projections", projections)
@@ -95,6 +96,17 @@ func branches(c web.Ctx) error {
 	saved = value // want "^request-backed"
 	if !publish {
 		saved = value
+	}
+	mode := c.Query("mode")
+	modeValue := ""
+	if mode == "borrow" {
+		modeValue = c.Get("X-Mode")
+	}
+	if mode == "publish" {
+		saved = modeValue
+	}
+	if mode == "borrow" {
+		saved = modeValue // want "^request-backed"
 	}
 	value = "reset"
 	saved = value

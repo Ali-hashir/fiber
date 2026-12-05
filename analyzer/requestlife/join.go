@@ -8,96 +8,181 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// waitsForGroup recognizes the structured WaitGroup.Go/Wait idiom. Waiting
-// on another group, or returning along a branch that bypasses Wait, does not
-// bound the task's lifetime.
-func waitsForGroup(start *ssa.Call) bool {
-	group := borrowedReceiver(&start.Call)
-	return waitsOnAllReturns(start, func(ins ssa.Instruction) bool {
-		call, ok := ins.(*ssa.Call)
-		if !ok {
+func groupMethod(c *ssa.CallCommon) string {
+	pkg, recv, method := ownershipMethod(c)
+	if pkg == "sync" && recv == "WaitGroup" {
+		return method
+	}
+	return ""
+}
+
+// waitsForGroup proves a join on a local group. For a manual launch, the
+// worker owns the matching Done and a single Add(1) precedes the launch.
+func waitsForGroup(start ssa.Instruction, group ssa.Value, worker *ssa.MakeClosure) bool {
+	cell, ok := group.(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	added, deferredWait := false, false
+	for _, use := range *cell.Referrers() {
+		if use == worker {
+			continue
+		}
+		call, ok := use.(ssa.CallInstruction)
+		if !ok || borrowedReceiver(call.Common()) != cell {
 			return false
 		}
-		pkg, recv, method := ownershipMethod(&call.Call)
-		return pkg == "sync" && recv == "WaitGroup" && method == "Wait" && borrowedReceiver(&call.Call) == group
+		switch groupMethod(call.Common()) {
+		case "Go":
+		case "Wait":
+			if _, ok := call.(*ssa.Defer); ok && dominates(call, start) {
+				deferredWait = true
+			}
+		case "Add":
+			delta, ok := call.Common().Args[1].(*ssa.Const)
+			_, direct := call.(*ssa.Call)
+			if worker == nil || added || !direct || !ok || delta.Int64() != 1 || !dominates(call, start) {
+				return false
+			}
+			// One Add outside a loop cannot account for every iteration's
+			// worker. In the same block, each execution performs both.
+			if call.Block() != start.Block() && launchRepeats(start) {
+				return false
+			}
+			added = true
+		default:
+			// An independent Done or reassignment can release another worker.
+			return false
+		}
+	}
+	if worker != nil && !added {
+		return false
+	}
+	return deferredWait || waitsOnAllReturns(start, cell, func(ins ssa.Instruction) bool {
+		call, ok := ins.(ssa.CallInstruction)
+		if !ok || groupMethod(call.Common()) != "Wait" || borrowedReceiver(call.Common()) != cell {
+			return false
+		}
+		_, async := call.(*ssa.Go)
+		return !async
 	})
 }
 
-func waitsOnAllReturns(start ssa.Instruction, match func(ssa.Instruction) bool) bool {
-	proven := map[*ssa.BasicBlock]bool{}
-	active := map[*ssa.BasicBlock]bool{}
-	var waits func(*ssa.BasicBlock, int) bool
-	waits = func(b *ssa.BasicBlock, offset int) bool {
-		if offset == 0 && proven[b] {
-			return true
-		}
-		if active[b] {
-			return false
-		}
-		active[b] = true
-		defer delete(active, b)
-		if slices.ContainsFunc(b.Instrs[offset:], match) {
-			if offset == 0 {
-				proven[b] = true
-			}
-			return true
-		}
-		for _, next := range b.Succs {
-			if !waits(next, 0) {
-				return false
-			}
-		}
-		ok := len(b.Succs) > 0
-		if offset == 0 {
-			proven[b] = ok
-		}
-		return ok
+func dominates(earlier, later ssa.Instruction) bool {
+	if earlier.Block() != later.Block() {
+		return earlier.Block().Dominates(later.Block())
 	}
-	block := start.Block()
-	return waits(block, slices.Index(block.Instrs, start)+1)
+	instrs := earlier.Block().Instrs
+	return slices.Index(instrs, earlier) < slices.Index(instrs, later)
 }
 
-// joinedClosure proves the private done-channel idiom. The callback defers
-// close before other defers, and the caller receives on every return path.
-// Neither side can hand the channel to another sender.
+// Visit only paths that have not waited yet. A loop back edge can run
+// another task in the same group; only an exit bypassing the wait matters.
+func waitsOnAllReturns(start, allocation ssa.Instruction, match func(ssa.Instruction) bool) bool {
+	entry := start.Block()
+	next := []*ssa.BasicBlock{entry}
+	seen := map[*ssa.BasicBlock]bool{}
+	matched := false
+	offset := slices.Index(entry.Instrs, start) + 1
+	for len(next) > 0 {
+		block := next[len(next)-1]
+		next = next[:len(next)-1]
+		instrs := block.Instrs[offset:]
+		offset = 0
+		joined := false
+		for _, ins := range instrs {
+			// A fresh group in the next iteration cannot join this worker.
+			if ins == allocation {
+				return false
+			}
+			if match(ins) {
+				joined, matched = true, true
+				break
+			}
+			if call, ok := ins.(*ssa.Call); ok {
+				pkg, _, name := ownershipMethod(&call.Call)
+				if pkg == "runtime" && name == "Goexit" {
+					return false
+				}
+			}
+		}
+		if joined {
+			continue
+		}
+		if len(block.Succs) == 0 {
+			return false
+		}
+		for _, succ := range block.Succs {
+			if !seen[succ] {
+				seen[succ] = true
+				next = append(next, succ)
+			}
+		}
+	}
+	return matched
+}
+
+// A private done channel and a WaitGroup both rely on the worker registering
+// its completion defer first, so it runs after all other deferred work.
 func joinedClosure(start *ssa.Go) bool {
-	cell := completionCell(start)
-	return cell != nil && waitsOnAllReturns(start, func(ins ssa.Instruction) bool {
+	worker, done := completionDefer(start)
+	if done == nil {
+		return false
+	}
+	if groupMethod(&done.Call) == "Done" {
+		free, ok := borrowedReceiver(&done.Call).(*ssa.FreeVar)
+		if !ok || len(*free.Referrers()) != 1 {
+			return false
+		}
+		fn := start.Call.StaticCallee()
+		return waitsForGroup(start, worker.Bindings[slices.Index(fn.FreeVars, free)], worker)
+	}
+	cell := completionChannel(start, worker, done)
+	return cell != nil && waitsOnAllReturns(start, cell, func(ins ssa.Instruction) bool {
 		receive, ok := ins.(*ssa.UnOp)
 		return ok && receive.Op == token.ARROW && matches(receive.X, cell)
 	})
 }
 
-func completionCell(start *ssa.Go) *ssa.Alloc {
+func completionDefer(start *ssa.Go) (*ssa.MakeClosure, *ssa.Defer) {
 	worker, ok := start.Call.Value.(*ssa.MakeClosure)
 	fn := start.Call.StaticCallee()
-	if !ok || fn == nil || len(fn.Blocks) == 0 || len(*worker.Referrers()) != 1 || beforeInstruction(start, func(ins ssa.Instruction) bool { return ins == start }) {
-		return nil
+	if !ok || fn == nil || len(fn.Blocks) == 0 || len(*worker.Referrers()) != 1 {
+		return nil, nil
 	}
 	for _, ins := range fn.Blocks[0].Instrs {
-		d, ok := ins.(*ssa.Defer)
-		if !ok {
-			continue
+		if d, ok := ins.(*ssa.Defer); ok {
+			return worker, d
 		}
-		closeFn, ok := d.Call.Value.(*ssa.Builtin)
-		if !ok || closeFn.Name() != "close" {
-			return nil
-		}
-		load, ok := d.Call.Args[0].(*ssa.UnOp)
-		if !ok || load.Op != token.MUL || len(*load.Referrers()) != 1 {
-			return nil
-		}
-		free, ok := load.X.(*ssa.FreeVar)
-		if !ok || len(*free.Referrers()) != 1 {
-			return nil
-		}
-		cell, ok := worker.Bindings[slices.Index(fn.FreeVars, free)].(*ssa.Alloc)
-		if ok && privateCompletion(cell, worker) {
-			return cell
-		}
+	}
+	return nil, nil
+}
+
+func completionChannel(start *ssa.Go, worker *ssa.MakeClosure, done *ssa.Defer) *ssa.Alloc {
+	if done == nil {
 		return nil
 	}
+	closeFn, ok := done.Call.Value.(*ssa.Builtin)
+	if !ok || closeFn.Name() != "close" || launchRepeats(start) {
+		return nil
+	}
+	load, ok := done.Call.Args[0].(*ssa.UnOp)
+	if !ok || load.Op != token.MUL || len(*load.Referrers()) != 1 {
+		return nil
+	}
+	free, ok := load.X.(*ssa.FreeVar)
+	if !ok || len(*free.Referrers()) != 1 {
+		return nil
+	}
+	cell, ok := worker.Bindings[slices.Index(free.Parent().FreeVars, free)].(*ssa.Alloc)
+	if ok && privateCompletion(cell, worker) {
+		return cell
+	}
 	return nil
+}
+
+func launchRepeats(start ssa.Instruction) bool {
+	return beforeInstruction(start, func(ins ssa.Instruction) bool { return ins == start })
 }
 
 // beforeInstruction follows predecessor edges, including back edges: seeing

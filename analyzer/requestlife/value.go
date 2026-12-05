@@ -185,15 +185,14 @@ func (f *frame) load(v value) value {
 	return out
 }
 
-func (f *frame) store(dst, src value) {
+func (f *frame) store(dst, src value) { f.write(dst, src, true) }
+
+func (f *frame) write(dst, src value, overwrite bool) {
 	refs := dst[""].refs
 	for loc := range refs {
-		if _, global := loc.base.(*ssa.Global); global {
-			continue
-		}
 		old := f.memory[loc.base]
 		next := value{}
-		strong := len(refs) == 1 && !strings.Contains(loc.path, anyIndex)
+		strong := overwrite && len(refs) == 1 && !strings.Contains(loc.path, anyIndex)
 		for path, l := range old {
 			inView := strings.HasPrefix(path, loc.path)
 			if inView && (loc.low != 0 || loc.limit != 0) {
@@ -205,10 +204,48 @@ func (f *frame) store(dst, src value) {
 			}
 		}
 		for path, l := range src {
+			if i, rest, ok := sliceIndex(path); ok && loc.low != 0 {
+				path = indexKey(i+loc.low) + rest
+			}
 			next.include(loc.path+path, l)
 		}
 		f.memory[loc.base] = next
 	}
+}
+
+// A destination can outlive the handler even when the published pointer
+// preceded the borrow. Follow the current contents of this frame's globals,
+// so replacing a global pointer also severs that path.
+func (f *frame) globallyReachable(target location) bool {
+	seen := make(map[location]bool)
+	var reaches func(value) bool
+	reaches = func(v value) bool {
+		for _, member := range v {
+			for loc := range member.refs {
+				if relative, inside := strings.CutPrefix(target.path, loc.path); inside && loc.base == target.base {
+					if loc.low == 0 && loc.limit == 0 {
+						return true
+					}
+					if i, _, indexed := sliceIndex(relative); indexed && i >= loc.low && (loc.limit == 0 || i < loc.limit-1) {
+						return true
+					}
+				}
+				if !seen[loc] {
+					seen[loc] = true
+					if reaches(loc.view(f.memory[loc.base])) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for base, v := range f.memory {
+		if _, global := base.(*ssa.Global); global && reaches(v) {
+			return true
+		}
+	}
+	return false
 }
 
 func subaddress(v value, key string) value {

@@ -91,7 +91,7 @@ func routerMethod(common *ssa.CallCommon) string {
 	case fiberAppType, "Router", "Group", "Register", "Registering", "domainRouter", "domainRegistering":
 		switch method {
 		case "Get", "Head", "Post", "Put", "Delete", "Connect", "Options", "Trace", "Patch", queryMethod,
-			"Add", "All", "Use", "Group", "Domain", routeMethod, "RouteChain", "Name":
+			"Add", allMethod, "Use", "Group", "Domain", routeMethod, "RouteChain", "Name":
 			return method
 		}
 	}

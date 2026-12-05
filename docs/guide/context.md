@@ -58,21 +58,22 @@ go build -o /tmp/fiberlint ./cmd/fiberlint
 go vet -vettool=/tmp/fiberlint ./...
 ```
 
-For example, assigning `id := c.Params("id")` to a package variable in a
-default-config handler retains a request-backed string. The diagnostic points
-to the assignment and identifies the accessor that supplied the value.
-Assigning `strings.Clone(id)` keeps an independent copy. To inspect both
+For example, a handler on an app created with `fiber.New()` can read a route
+parameter with `id := c.Params("id")`. Storing `id` in a package variable
+keeps a reference to request data. The diagnostic highlights the assignment
+and points back to `c.Params("id")`. Trimming the string can still retain the
+same storage. Assigning `strings.Clone(id)` keeps an independent copy. To inspect both
 locations in machine-readable form, add `-json` to the vet command.
 
 The checker follows known Fiber accessors through local code and supported
 helpers into package storage, external channels, goroutines and delayed
 callbacks. It accounts for copies and locally visible `Immutable` settings.
 When it cannot establish the handling app's configuration, it checks pooled
-handles and other unconditional sources. It recognizes bounded synchronization
-patterns such as `WaitGroup.Go` followed by `Wait`. In timeout middleware it
+handles and other unconditional sources. It recognizes synchronization through
+a local `WaitGroup` or a private completion channel. A worker that writes to a
+global can still leak request data even when the handler waits for it. In timeout middleware it
 checks whether every return path waits for the worker or protects both the
-Fiber context and the underlying fasthttp request. Data the worker publishes
-elsewhere can still escape. Custom synchronization, dynamic dispatch,
+Fiber context and the underlying fasthttp request. Custom synchronization, dynamic dispatch,
 reflection and unmodeled helpers can limit what the checker can establish.
 
 ### Using context outside the handler

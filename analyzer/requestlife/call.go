@@ -2,7 +2,6 @@ package requestlife
 
 import (
 	"go/token"
-	"go/types"
 	"maps"
 	"slices"
 
@@ -62,11 +61,23 @@ func (a *analysisState) substitute(os origins, args []value, actuals []ssa.Value
 
 func (a *analysisState) call(f *frame, c *ssa.CallCommon, pos token.Pos) value {
 	if builtin, ok := c.Value.(*ssa.Builtin); ok {
-		return builtinResult(f, builtin.Name(), c)
+		a.builtin(f, builtin.Name(), c, pos)
+		return nil
 	}
 	recv := f.sources(f.get(borrowedReceiver(c)))
-	if i := retainedCallback(c); i >= 0 {
-		a.retain(pos, f.sources(f.get(c.Args[i])), "captured by a callback that can outlive the handler")
+	pkg, receiver, method := ownershipMethod(c)
+	if retainsCallback(pkg, receiver, method) {
+		const message = "captured by a callback that can outlive the handler"
+		callback := f.get(c.Args[len(c.Args)-1])
+		if local, ok := borrowedReceiver(c).(*ssa.Alloc); ok && pkg == ownershipFastHTTP && method == hijackMethod {
+			// Hijack only stores the callback on this RequestCtx. If the owner
+			// escapes later, its currently installed callback goes with it.
+			slot := subaddress(f.get(local), "hijack/")
+			a.publish(f, slot, pos, f.sources(callback), message)
+			f.store(slot, callback)
+		} else {
+			a.retain(pos, f.sources(callback), message)
+		}
 	}
 	if label, conditional := borrowedResult(c); label != "" {
 		v := sourceValue(acquired(recv, pos, label, conditional))
@@ -82,11 +93,12 @@ func (a *analysisState) call(f *frame, c *ssa.CallCommon, pos token.Pos) value {
 		}
 		return out
 	}
-	pkg, receiver, method := ownershipMethod(c)
 	if dst, paths, conditional := boundFields(c); len(paths) > 0 {
 		os := sourceValue(acquired(recv, pos, "fiber.Bind."+method, conditional))
 		for _, path := range paths {
-			f.store(subaddress(f.get(dst), path), os)
+			slot := subaddress(f.get(dst), path)
+			a.publish(f, slot, pos, os[""].sources, "bound into externally held storage")
+			f.store(slot, os)
 		}
 		return nil
 	}
@@ -108,8 +120,17 @@ func (a *analysisState) call(f *frame, c *ssa.CallCommon, pos token.Pos) value {
 	case ownershipFiber, ownershipFastHTTP:
 		return nil // Only the inventoried API results have an ownership contract.
 	case "strings", "bytes":
-		if receiver == "" && method == cloneMethod {
-			return nil
+		if receiver == "" {
+			// Trimming returns a view of the first argument. A borrowed
+			// delimiter cannot give an independently owned result a borrow.
+			switch method {
+			case cloneMethod:
+				return nil
+			case "Trim", "TrimLeft", "TrimRight", "TrimSpace", "TrimPrefix", "TrimSuffix":
+				return f.get(c.Args[0])
+			case "CutPrefix", "CutSuffix":
+				return tupleField(0, f.get(c.Args[0]))
+			}
 		}
 	case "maps", "slices":
 		if receiver == "" && method == cloneMethod && len(c.Args) == 1 {
@@ -158,7 +179,7 @@ func (a *analysisState) call(f *frame, c *ssa.CallCommon, pos token.Pos) value {
 		if k.target == 0 {
 			a.retain(at, resolved, k.message)
 		} else if k.target <= len(c.Args) {
-			a.publish(f.get(c.Args[k.target-1]), at, resolved, k.message)
+			a.publish(f, f.get(c.Args[k.target-1]), at, resolved, k.message)
 		}
 	}
 	out := value{}
@@ -170,41 +191,4 @@ func (a *analysisState) call(f *frame, c *ssa.CallCommon, pos token.Pos) value {
 		out.add(tupleField(i, v))
 	}
 	return out
-}
-
-func elementBorrows(t types.Type) bool {
-	switch t := t.Underlying().(type) {
-	case *types.Slice:
-		return canBorrow(t.Elem())
-	case *types.Map:
-		return canBorrow(t.Key()) || canBorrow(t.Elem())
-	}
-	return false
-}
-
-func builtinResult(f *frame, name string, c *ssa.CallCommon) value {
-	switch name {
-	case "clear":
-		f.store(f.get(c.Args[0]), nil)
-	case "delete":
-		dst := f.get(c.Args[0])
-		key := elementKey(c.Args[1])
-		f.store(subaddress(dst, key), nil)
-		f.store(subaddress(dst, "keys/"+key), nil)
-	case "copy":
-		if elementBorrows(c.Args[0].Type()) {
-			f.store(subaddress(f.get(c.Args[0]), anyIndex), sourceValue(f.sources(f.get(c.Args[1]))))
-		}
-	}
-	if name != "append" || len(c.Args) == 0 {
-		return nil
-	}
-	v := value{}
-	v.add(f.get(c.Args[0]))
-	if elementBorrows(c.Args[0].Type()) {
-		for _, arg := range c.Args[1:] {
-			v.include(anyIndex, leaf{sources: f.sources(f.get(arg))})
-		}
-	}
-	return v
 }

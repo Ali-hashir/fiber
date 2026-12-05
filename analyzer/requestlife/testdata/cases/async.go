@@ -2,6 +2,7 @@ package cases
 
 import (
 	"bufio"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -53,5 +54,84 @@ func deferred(c fiber.Ctx) error {
 	changed := "owned"
 	defer func() { saved = changed }() // want "^request-backed"
 	changed = c.Get("X-After")
+	return nil
+}
+
+func waitGroupWorkers(c fiber.Ctx) error {
+	var joined sync.WaitGroup
+	joined.Go(func() {
+		stored = c.Request() // want "request-backed value assigned to package variable stored"
+	})
+	joined.Wait()
+
+	var deferred sync.WaitGroup
+	defer deferred.Wait()
+	deferred.Go(func() { _ = c.Request() })
+
+	var batch sync.WaitGroup
+	for range len(c.Path()) {
+		batch.Go(func() { _ = c.Request() })
+	}
+	batch.Wait()
+
+	var manual sync.WaitGroup
+	manual.Add(1)
+	go func() {
+		defer manual.Done()
+		_ = c.Request()
+	}()
+	manual.Wait()
+
+	var each sync.WaitGroup
+	for range len(c.Path()) {
+		each.Add(1)
+		go func() {
+			defer each.Done()
+			_ = c.Request()
+		}()
+	}
+	each.Wait()
+
+	var early sync.WaitGroup
+	early.Add(1)
+	go func() { // want "request-backed value passed to a goroutine"
+		early.Done()
+		_ = c.Request()
+	}()
+	early.Wait()
+	return nil
+}
+
+func singleAddForManyWorkers(c fiber.Ctx) error {
+	var group sync.WaitGroup
+	group.Add(1)
+	for range len(c.Path()) {
+		go func() { // want "request-backed value passed to a goroutine"
+			defer group.Done()
+			_ = c.Request()
+		}()
+	}
+	group.Wait()
+	return nil
+}
+
+func waitInAnotherIteration(c fiber.Ctx) error {
+	for i := range len(c.Path()) {
+		var group sync.WaitGroup
+		if i > 0 {
+			group.Wait()
+		}
+		group.Go(func() { _ = c.Request() }) // want "request-backed value captured by a goroutine"
+	}
+	return nil
+}
+
+func exitsBeforeJoining(c fiber.Ctx) error {
+	var group sync.WaitGroup
+	group.Go(func() { _ = c.Request() }) // want "request-backed value captured by a goroutine"
+	if c.IsAbandoned() {
+		runtime.Goexit()
+	}
+	group.Wait()
 	return nil
 }

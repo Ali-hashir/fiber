@@ -20,7 +20,8 @@ func reclaimedBinding(start *ssa.Go) ssa.Value {
 	if !ok || fn == nil {
 		return nil
 	}
-	done := completionCell(start)
+	closure, deferred := completionDefer(start)
+	done := completionChannel(start, closure, deferred)
 	if done == nil {
 		return nil
 	}
